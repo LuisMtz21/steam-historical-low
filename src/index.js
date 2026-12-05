@@ -149,7 +149,7 @@ async function runCheck(env, { manual = false, reportManual = true } = {}) {
   }
 
   const previousState = await env.KV.get(STATE_KEY, "json") || {};
-  const nextState = { ...previousState };
+  const nextState = {};
   const notifications = [];
   let withoutMexicanPrice = 0;
   let withoutComparableHistoricalLow = 0;
@@ -171,34 +171,14 @@ async function runCheck(env, { manual = false, reportManual = true } = {}) {
     .map(([appid]) => String(appid));
   await env.KV.put(ACTIVE_OFFERS_KEY, JSON.stringify(activeOfferAppids));
 
-  // Primera sincronización: consultar el mínimo histórico de todos los juegos con precio.
-  // Después solo se vuelve a consultar cuando el precio toca o rompe el mínimo guardado.
+  // Consultar el mínimo histórico de los juegos que están en oferta.
+  // El mínimo no se almacena localmente: Steam Index es la única referencia.
   const historyCandidates = appids.filter(appid => {
-    const steamPrice = steamMexicanPrices.get(String(appid));
-    if (!steamPrice) return false;
-    const currentAmount = Number(steamPrice.price?.amount);
-    const old = previousState[String(appid)];
-    const hasOldLow = Boolean(
-      old &&
-      old.lowAmount !== null &&
-      old.lowAmount !== undefined &&
-      Number.isFinite(Number(old.lowAmount)) &&
-      old.lowCurrency === "MXN"
-    );
-    const lastHistoryCheck = Date.parse(old?.historyCheckedAt || "");
-    const historyCheckDue = !Number.isFinite(lastHistoryCheck) ||
-      Date.now() - lastHistoryCheck >= 24 * 60 * 60 * 1000;
-    if (!hasOldLow) return historyCheckDue;
-    const isBelowOldLow = currentAmount < Number(old.lowAmount) - 0.000001;
-    const isAtOrBelowOldLow = currentAmount <= Number(old.lowAmount) + 0.000001;
-    // Un precio que rompe el mínimo se valida inmediatamente; un mínimo ya revisado
-    // solo se vuelve a consultar cada 24 horas para evitar repetir llamadas.
-    return isBelowOldLow || (isAtOrBelowOldLow && historyCheckDue);
+    const price = steamMexicanPrices.get(String(appid));
+    return Boolean(price && Number(price.discountPercent) > 0);
   });
 
-  // Cloudflare Free permite 50 subrequests externos por ejecución.
-  // Procesamos 10 historiales por revisión y rotamos el cursor para completar
-  // la wishlist en varias ejecuciones sin superar ese límite.
+  // Se procesan hasta 10 historiales por ejecución y se rota el cursor.
   const historyCursor = await env.KV.get(HISTORY_CURSOR_KEY);
   const cursorIndex = appids.indexOf(String(historyCursor));
   const historyCandidateSet = new Set(historyCandidates);
@@ -231,22 +211,15 @@ async function runCheck(env, { manual = false, reportManual = true } = {}) {
       Number.isFinite(Number(steamIndexLow.amount))
     );
     const old = previousState[key];
-    const hasPreviousLow = Boolean(
-      old &&
-      old.lowAmount !== null &&
-      old.lowAmount !== undefined &&
-      Number.isFinite(Number(old.lowAmount)) &&
-      old.lowCurrency === "MXN"
-    );
-    const hasHistoricalReference = hasHistoricalLow || hasPreviousLow;
-    if (!hasHistoricalReference) {
+
+    if (!hasHistoricalLow) {
       withoutComparableHistoricalLow++;
       withoutAnyHistoricalLow++;
     }
 
     if (!hasCurrentPrice) {
       if (currentPrice && currentPrice.currency !== "MXN") withoutMexicanPrice++;
-      if (!hasHistoricalReference) withoutBothPrices++;
+      if (!hasHistoricalLow) withoutBothPrices++;
       else withoutCurrentPrice++;
       continue;
     }
@@ -256,40 +229,30 @@ async function runCheck(env, { manual = false, reportManual = true } = {}) {
     checked++;
 
     const regularAmount = Number(regularPrice?.amount);
-    const previousLowAmount = hasPreviousLow ? Number(old.lowAmount) : null;
-    const steamIndexLowAmount = hasHistoricalLow ? Number(steamIndexLow.amount) : null;
-    const knownLows = [previousLowAmount, steamIndexLowAmount].filter(value => Number.isFinite(value) && value >= 0);
-    const comparisonLow = knownLows.length ? Math.min(...knownLows) : null;
-    const hasReference = comparisonLow !== null;
+    const historicalLowAmount = hasHistoricalLow ? Number(steamIndexLow.amount) : null;
+    const hasReference = historicalLowAmount !== null;
     const isDiscounted = discountPercent > 0 && Number.isFinite(regularAmount) && currentAmount < regularAmount;
     const epsilon = 0.000001;
 
-    const isNewRecord = hasReference && (
-      currentAmount < comparisonLow - epsilon ||
-      (hasPreviousLow && hasHistoricalLow &&
-        steamIndexLowAmount < previousLowAmount - epsilon &&
-        currentAmount <= steamIndexLowAmount + epsilon)
-    );
-    const isAtLow = hasReference && currentAmount <= comparisonLow + epsilon;
+    // Steam Index devuelve el mínimo histórico vigente. No guardamos mínimos en KV.
+    const isNewRecord = hasReference && currentAmount < historicalLowAmount - epsilon;
+    const isAtLow = hasReference && currentAmount <= historicalLowAmount + epsilon;
     if (isNewRecord) newHistoricalLowCount++;
-    else if (isAtLow && !old?.wasAtLow) atHistoricalLowCount++;
-    else if (isDiscounted && hasReference && !isAtLow) discountedAboveHistoricalLowCount++;
+    else if (isAtLow) atHistoricalLowCount++;
+    else if (isDiscounted && hasReference) discountedAboveHistoricalLowCount++;
 
-    const nextLowAmount = isNewRecord
-      ? currentAmount
-      : (hasReference ? comparisonLow : null);
-    const lowSource = steamIndexLow
-      ? "Steam Index · Steam México (desde septiembre de 2026)"
-      : "mínimo histórico guardado por el monitor";
     const title = old?.title || steamPrice?.title || "Steam App " + appid;
+    const lastNotifiedPrice = Number.isFinite(Number(old?.lastNotifiedPrice))
+      ? Number(old.lastNotifiedPrice)
+      : null;
 
-    // Solo notificamos mínimos cuando existe una oferta real.
-    // Guardamos por separado si ya se notificó un mínimo con descuento:
-    // un precio sin descuento no debe bloquear una alerta posterior.
-    const wasAtDiscountedLow = Boolean(old?.wasAtDiscountedLow);
+    // Una alerta por precio mínimo durante cada oferta. Si el precio rompe
+    // el último precio notificado, se permite una nueva alerta de récord.
     let type = null;
-    if (isDiscounted && isNewRecord) type = "NUEVO MÍNIMO HISTÓRICO";
-    else if (isDiscounted && isAtLow && !wasAtDiscountedLow) type = "MÍNIMO HISTÓRICO";
+    if (isDiscounted && isAtLow) {
+      if (lastNotifiedPrice === null) type = isNewRecord ? "NUEVO MÍNIMO HISTÓRICO" : "MÍNIMO HISTÓRICO";
+      else if (currentAmount < lastNotifiedPrice - epsilon) type = "NUEVO MÍNIMO HISTÓRICO";
+    }
 
     if (type) {
       const defaultCover = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/" + appid + "/header.jpg";
@@ -300,13 +263,9 @@ async function runCheck(env, { manual = false, reportManual = true } = {}) {
         appid,
         price: currentAmount,
         regularPrice: Number.isFinite(regularAmount) ? regularAmount : null,
-        historicalLow: isNewRecord ? currentAmount : comparisonLow,
-        previousHistoricalLow: isNewRecord
-          ? (hasHistoricalLow && currentAmount < steamIndexLowAmount - epsilon
-            ? steamIndexLowAmount
-            : (hasPreviousLow ? previousLowAmount : steamIndexLowAmount))
-          : null,
-        historicalLowSource: lowSource,
+        historicalLow: historicalLowAmount,
+        previousHistoricalLow: lastNotifiedPrice,
+        historicalLowSource: "Steam Index · Steam México",
         currency: "MXN",
         discountPercent,
         cover: defaultCover,
@@ -317,19 +276,14 @@ async function runCheck(env, { manual = false, reportManual = true } = {}) {
       });
     }
 
-    nextState[key] = {
-      title,
-      lowAmount: nextLowAmount,
-      lowCurrency: "MXN",
-      wasAtLow: isAtLow,
-      wasAtDiscountedLow: isDiscounted && (isAtLow || isNewRecord),
-      // Marcar también los intentos sin historial disponible para que no se repitan
-      // indefinidamente y la revisión completa pueda avanzar al siguiente lote.
-      historyCheckedAt: historyBatchCandidates.includes(key)
-        ? new Date().toISOString()
-        : (old?.historyCheckedAt || null),
-      checkedAt: new Date().toISOString()
-    };
+    // Solo se conserva estado mientras el juego siga en oferta.
+    if (isDiscounted) {
+      nextState[key] = {
+        title,
+        lastNotifiedPrice: type ? currentAmount : lastNotifiedPrice,
+        lastAlertedAt: type ? new Date().toISOString() : (old?.lastAlertedAt || null)
+      };
+    }
   }
 
   const testSent = await env.KV.get("telegram-test-sent");
@@ -368,7 +322,13 @@ async function runCheck(env, { manual = false, reportManual = true } = {}) {
     await sendTelegramPhoto(env, notification);
   }
 
-  // Persistimos el estado después de confirmar los envíos para no perder alertas si Telegram falla.
+  // El estado local solo contiene juegos actualmente en oferta.
+  const activeDiscountedSet = new Set(activeOfferAppids.map(String));
+  for (const key of Object.keys(nextState)) {
+    if (!activeDiscountedSet.has(key)) delete nextState[key];
+  }
+
+  // Persistimos únicamente el control de alertas de ofertas que siguen activas.
   await env.KV.put(STATE_KEY, JSON.stringify(nextState));
   if (historyBatchCandidates.length) {
     await env.KV.put(HISTORY_CURSOR_KEY, historyBatchCandidates[historyBatchCandidates.length - 1]);
