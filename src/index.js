@@ -28,13 +28,14 @@ export default {
         }
 
         if (request.method === "GET" && url.pathname === "/api/status") {
+          const activeOffers = new Set((await env.KV.get(ACTIVE_OFFERS_KEY, "json") || []).map(String));
           return json({
             ok: true,
             service: "Steam Historical Low Notifier",
             settings: await getSettings(env),
             lastRun: await env.KV.get(LAST_RUN_KEY),
             lastResult: await env.KV.get(LAST_RESULT_KEY, "json"),
-            historyCount: (await env.KV.get(HISTORY_KEY, "json") || []).filter(item => item.currency === "MXN").length,
+            historyCount: (await env.KV.get(HISTORY_KEY, "json") || []).filter(item => item.currency === "MXN" && activeOffers.has(String(item.appid))).length,
             connections: {
               steam: true,
               telegram: Boolean(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID),
