@@ -8,6 +8,7 @@ const HISTORY_KEY = "notification-history-v1";
 const SETTINGS_KEY = "monitor-settings-v1";
 const LAST_RUN_KEY = "last-run-v1";
 const LAST_RESULT_KEY = "last-result-v1";
+const ACTIVE_OFFERS_KEY = "active-offers-v1";
 const BATCH_SIZE = 100;
 const MAX_ALERTS_PER_RUN = 10;
 
@@ -49,7 +50,8 @@ export default {
 
         if (request.method === "GET" && url.pathname === "/api/history") {
           const history = (await env.KV.get(HISTORY_KEY, "json") || []).filter(item => item.currency === "MXN");
-          return json({ history });
+          const activeOffers = new Set((await env.KV.get(ACTIVE_OFFERS_KEY, "json") || []).map(String));
+          return json({ history: history.filter(item => activeOffers.has(String(item.appid))) });
         }
 
         if (request.method === "POST" && url.pathname === "/api/run") {
@@ -163,6 +165,10 @@ async function runCheck(env, { manual = false, reportManual = true } = {}) {
 
   const steamMexicanPrices = await getSteamMexicanPrices(appids, env);
   steamMexicanPricesCount = steamMexicanPrices.size;
+  const activeOfferAppids = [...steamMexicanPrices.entries()]
+    .filter(([, price]) => Number(price.discountPercent) > 0)
+    .map(([appid]) => String(appid));
+  await env.KV.put(ACTIVE_OFFERS_KEY, JSON.stringify(activeOfferAppids));
 
   // Primera sincronización: consultar el mínimo histórico de todos los juegos con precio.
   // Después solo se vuelve a consultar cuando el precio toca o rompe el mínimo guardado.
@@ -281,8 +287,8 @@ async function runCheck(env, { manual = false, reportManual = true } = {}) {
     // un precio sin descuento no debe bloquear una alerta posterior.
     const wasAtDiscountedLow = Boolean(old?.wasAtDiscountedLow);
     let type = null;
-    if (isDiscounted && isNewRecord) type = "NUEVO MÍNIMO REGISTRADO";
-    else if (isDiscounted && isAtLow && !wasAtDiscountedLow) type = "MÍNIMO HISTÓRICO REGISTRADO";
+    if (isDiscounted && isNewRecord) type = "NUEVO MÍNIMO HISTÓRICO";
+    else if (isDiscounted && isAtLow && !wasAtDiscountedLow) type = "MÍNIMO HISTÓRICO";
 
     if (type) {
       const defaultCover = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/" + appid + "/header.jpg";
@@ -661,19 +667,11 @@ function formatAlert(item) {
   const money = value => new Intl.NumberFormat("es-MX", {
     style: "currency", currency: "MXN", maximumFractionDigits: 2
   }).format(value);
-  const lowLines = item.type === "NUEVO MÍNIMO HISTÓRICO"
-    ? [
-        `Mínimo histórico anterior: ${money(item.previousHistoricalLow)} MXN`,
-        `Nuevo mínimo histórico: ${money(item.historicalLow)} MXN`
-      ]
-    : [`Mínimo histórico Steam México: ${money(item.historicalLow)} MXN`];
   return [
     `🎮 ${item.type}`,
     item.title,
     `Precio actual: ${money(item.price)} MXN`,
-    ...lowLines,
     `Descuento: ${item.discountPercent}%`,
-    `Descuento válido hasta: ${formatDiscountExpiration(item.discountExpiration)}`,
     item.url,
     `Historial de precios SteamDB México: https://steamdb.info/app/${item.appid}/?cc=mx`
   ].join("\n");
