@@ -242,7 +242,9 @@ async function runCheck(env, { manual = false, reportManual = true } = {}) {
     else if (isDiscounted && hasReference) discountedAboveHistoricalLowCount++;
 
     const title = old?.title || steamPrice?.title || "Steam App " + appid;
-    const lastNotifiedPrice = Number.isFinite(Number(old?.lastNotifiedPrice))
+    const lastNotifiedPrice = old?.lastNotifiedPrice !== null &&
+      old?.lastNotifiedPrice !== undefined &&
+      Number.isFinite(Number(old.lastNotifiedPrice))
       ? Number(old.lastNotifiedPrice)
       : null;
 
@@ -280,8 +282,8 @@ async function runCheck(env, { manual = false, reportManual = true } = {}) {
     if (isDiscounted) {
       nextState[key] = {
         title,
-        lastNotifiedPrice: type ? currentAmount : lastNotifiedPrice,
-        lastAlertedAt: type ? new Date().toISOString() : (old?.lastAlertedAt || null)
+        lastNotifiedPrice,
+        lastAlertedAt: old?.lastAlertedAt || null
       };
     }
   }
@@ -320,6 +322,11 @@ async function runCheck(env, { manual = false, reportManual = true } = {}) {
 
   for (const notification of notifications) {
     await sendTelegramPhoto(env, notification);
+    const key = String(notification.appid);
+    if (nextState[key]) {
+      nextState[key].lastNotifiedPrice = notification.price;
+      nextState[key].lastAlertedAt = notification.sentAt;
+    }
   }
 
   // El estado local solo contiene juegos actualmente en oferta.
